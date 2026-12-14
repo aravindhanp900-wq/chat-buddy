@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { createRateLimiter, createRequestHandler, sanitizeLiveOptions } from '../server/index.mjs';
+import { createFetchHandler, createRateLimiter, createRequestHandler, sanitizeLiveOptions } from '../server/index.mjs';
 
 async function invokeHandler(handler, { method = 'GET', url = '/', body } = {}) {
   const req = new EventEmitter();
@@ -135,4 +135,61 @@ test('server returns 503 when GEMINI_API_KEY is missing', async () => {
   });
   assert.equal(res.status, 503);
   assert.match(res.json().error, /GEMINI_API_KEY/);
+});
+
+test('createFetchHandler handles Vercel Web Request/Response endpoints', async () => {
+  const healthHandler = createFetchHandler({
+    route: '/api/health',
+    apiKey: 'test-key',
+  });
+  const healthRes = await healthHandler(new Request('https://chat-buddy-pi.vercel.app/api/health'));
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.configured, true);
+
+  const chatHandler = createFetchHandler({
+    route: '/api/chat',
+    apiKey: 'test-key',
+    aiFactory: () => ({
+      models: {
+        generateContent: async () => ({ text: 'Vercel reply OK' }),
+      },
+    }),
+  });
+
+  const badJsonRes = await chatHandler(
+    new Request('https://chat-buddy-pi.vercel.app/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    }),
+  );
+  assert.equal(badJsonRes.status, 400);
+
+  const chatRes = await chatHandler(
+    new Request('https://chat-buddy-pi.vercel.app/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'hi' }),
+    }),
+  );
+  assert.equal(chatRes.status, 200);
+  assert.equal((await chatRes.json()).reply, 'Vercel reply OK');
+});
+
+test('Vercel api/* entrypoints expose valid fetch handlers', async () => {
+  const modules = await Promise.all([
+    import('../api/health.js'),
+    import('../api/chat.js'),
+    import('../api/live-token.js'),
+    import('../api/transcribe.js'),
+  ]);
+  for (const mod of modules) {
+    assert.equal(typeof mod.default?.fetch, 'function');
+  }
+  const res = await modules[0].default.fetch(new Request('https://example.com/api/health'));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
 });

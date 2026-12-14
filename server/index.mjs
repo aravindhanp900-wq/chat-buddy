@@ -57,14 +57,18 @@ export function sanitizeLiveOptions(body = {}) {
   return { voiceName, language, recentContext, resumptionHandle };
 }
 
-function sendJson(res, statusCode, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
-  res.writeHead(statusCode, {
+function buildResponseHeaders(extraHeaders = {}) {
+  return {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     ...extraHeaders,
-  });
+  };
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, buildResponseHeaders(extraHeaders));
   res.end(body);
 }
 
@@ -96,12 +100,37 @@ async function readJsonBody(req) {
   });
 }
 
+async function readWebJsonBody(request) {
+  const contentLength = Number(request.headers.get('content-length') || '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    throw Object.assign(new Error('Request payload too large'), { statusCode: 413 });
+  }
+  const raw = await request.text();
+  if (!raw) return {};
+  if (Buffer.byteLength(raw, 'utf8') > MAX_BODY_BYTES) {
+    throw Object.assign(new Error('Request payload too large'), { statusCode: 413 });
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('Invalid JSON payload'), { statusCode: 400 });
+  }
+}
+
 function getClientKey(req) {
   const forwarded = req.headers['x-forwarded-for'];
   if (typeof forwarded === 'string' && forwarded.trim()) {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket.remoteAddress || 'local';
+  return req.socket?.remoteAddress || 'local';
+}
+
+function getWebClientKey(request) {
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (forwarded && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return request.headers.get('x-real-ip') || 'vercel';
 }
 
 function buildSystemInstruction(language, recentContext) {
@@ -169,15 +198,18 @@ const AUTHORIZED_LOGO_CANDIDATES = [
 ];
 
 export function findAuthorizedLogoUrl(publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../public')) {
-  for (const filename of AUTHORIZED_LOGO_CANDIDATES) {
-    if (fs.existsSync(path.join(publicDir, filename))) {
-      return `/${filename}`;
+  const dirs = [publicDir, path.resolve(process.cwd(), 'public')];
+  for (const dir of dirs) {
+    for (const filename of AUTHORIZED_LOGO_CANDIDATES) {
+      if (fs.existsSync(path.join(dir, filename))) {
+        return `/${filename}`;
+      }
     }
   }
   return null;
 }
 
-export function createRequestHandler({
+function createApiDispatcher({
   apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '',
   liveModel = DEFAULT_LIVE_MODEL,
   textModel = DEFAULT_TEXT_MODEL,
@@ -187,7 +219,7 @@ export function createRequestHandler({
   const createClient = (options = {}) => {
     if (!apiKey) {
       throw Object.assign(
-        new Error('GEMINI_API_KEY is not configured on the server. Add it to .env and restart the server.'),
+        new Error('GEMINI_API_KEY is not configured on the server. Add it to .env (or Vercel Environment Variables) and restart/redeploy.'),
         { statusCode: 503 },
       );
     }
@@ -195,37 +227,35 @@ export function createRequestHandler({
     return new GoogleGenAI({ apiKey, ...options });
   };
 
-  return async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-
-    if (req.method === 'GET' && url.pathname === '/api/health') {
-      sendJson(res, 200, {
-        ok: true,
-        configured: Boolean(apiKey),
-        liveModel,
-        textModel,
-        voices: Array.from(ALLOWED_VOICES),
-        logoUrl: findAuthorizedLogoUrl(),
-      });
-      return;
+  return async ({ method, pathname, clientKey, readBody }) => {
+    if (method === 'GET' && pathname === '/api/health') {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          configured: Boolean(apiKey),
+          liveModel,
+          textModel,
+          voices: Array.from(ALLOWED_VOICES),
+          logoUrl: findAuthorizedLogoUrl(),
+        },
+      };
     }
 
-    if (url.pathname.startsWith('/api/')) {
-      const rate = rateLimiter.check(`${getClientKey(req)}:${url.pathname}`);
+    if (pathname.startsWith('/api/')) {
+      const rate = rateLimiter.check(`${clientKey}:${pathname}`);
       if (!rate.allowed) {
-        sendJson(
-          res,
-          429,
-          { error: 'Rate limit exceeded. Please wait a moment before trying again.' },
-          { 'Retry-After': String(rate.retryAfterSeconds) },
-        );
-        return;
+        return {
+          statusCode: 429,
+          payload: { error: 'Rate limit exceeded. Please wait a moment before trying again.' },
+          extraHeaders: { 'Retry-After': String(rate.retryAfterSeconds) },
+        };
       }
     }
 
     try {
-      if (req.method === 'POST' && url.pathname === '/api/live-token') {
-        const body = await readJsonBody(req);
+      if (method === 'POST' && pathname === '/api/live-token') {
+        const body = await readBody();
         const { voiceName, language, recentContext, resumptionHandle } = sanitizeLiveOptions(body);
         const client = createClient({ httpOptions: { apiVersion: 'v1alpha' } });
 
@@ -268,27 +298,31 @@ export function createRequestHandler({
           },
         });
 
-        sendJson(res, 200, {
-          token: token.name,
-          model: liveModel,
-          apiVersion: 'v1alpha',
-          voiceName,
-          language,
-          expireTime,
-        });
-        return;
+        return {
+          statusCode: 200,
+          payload: {
+            token: token.name,
+            model: liveModel,
+            apiVersion: 'v1alpha',
+            voiceName,
+            language,
+            expireTime,
+          },
+        };
       }
 
-      if (req.method === 'POST' && url.pathname === '/api/chat') {
-        const body = await readJsonBody(req);
+      if (method === 'POST' && pathname === '/api/chat') {
+        const body = await readBody();
         const prompt = typeof body.prompt === 'string' ? body.prompt : '';
         const history = Array.isArray(body.history) ? body.history : [];
         const attachments = Array.isArray(body.attachments) ? body.attachments : [];
         const language = typeof body.language === 'string' ? body.language : 'en-US';
 
         if (!prompt.trim() && attachments.length === 0) {
-          sendJson(res, 400, { error: 'A message prompt or attachment is required.' });
-          return;
+          return {
+            statusCode: 400,
+            payload: { error: 'A message prompt or attachment is required.' },
+          };
         }
 
         const client = createClient();
@@ -305,22 +339,26 @@ export function createRequestHandler({
           },
         });
 
-        sendJson(res, 200, {
-          reply: response.text || 'I could not generate a response for that request.',
-          model: textModel,
-        });
-        return;
+        return {
+          statusCode: 200,
+          payload: {
+            reply: response.text || 'I could not generate a response for that request.',
+            model: textModel,
+          },
+        };
       }
 
-      if (req.method === 'POST' && url.pathname === '/api/transcribe') {
-        const body = await readJsonBody(req);
+      if (method === 'POST' && pathname === '/api/transcribe') {
+        const body = await readBody();
         const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : '';
         const mimeType = typeof body.mimeType === 'string' ? body.mimeType : 'audio/webm';
         const language = typeof body.language === 'string' ? body.language : 'en-US';
 
         if (!audioBase64) {
-          sendJson(res, 400, { error: 'Audio data is required for transcription.' });
-          return;
+          return {
+            statusCode: 400,
+            payload: { error: 'Audio data is required for transcription.' },
+          };
         }
 
         const client = createClient();
@@ -346,19 +384,58 @@ export function createRequestHandler({
           ],
         });
 
-        sendJson(res, 200, {
-          transcript: (response.text || '').trim(),
-          model: textModel,
-        });
-        return;
+        return {
+          statusCode: 200,
+          payload: {
+            transcript: (response.text || '').trim(),
+            model: textModel,
+          },
+        };
       }
 
-      sendJson(res, 404, { error: 'API route not found.' });
+      return {
+        statusCode: 404,
+        payload: { error: 'API route not found.' },
+      };
     } catch (error) {
-      const status = typeof error?.statusCode === 'number' ? error.statusCode : 500;
+      const statusCode = typeof error?.statusCode === 'number' ? error.statusCode : 500;
       const message = error instanceof Error ? error.message : 'Unexpected server error.';
-      sendJson(res, status, { error: message });
+      return {
+        statusCode,
+        payload: { error: message },
+      };
     }
+  };
+}
+
+export function createRequestHandler(options = {}) {
+  const dispatch = createApiDispatcher(options);
+  return async (req, res) => {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const result = await dispatch({
+      method: req.method || 'GET',
+      pathname: url.pathname,
+      clientKey: getClientKey(req),
+      readBody: () => readJsonBody(req),
+    });
+    sendJson(res, result.statusCode, result.payload, result.extraHeaders);
+  };
+}
+
+export function createFetchHandler({ route, ...options } = {}) {
+  const dispatch = createApiDispatcher(options);
+  return async (request) => {
+    const pathname = route || new URL(request.url).pathname;
+    const result = await dispatch({
+      method: request.method || 'GET',
+      pathname,
+      clientKey: getWebClientKey(request),
+      readBody: () => readWebJsonBody(request),
+    });
+    return new Response(JSON.stringify(result.payload), {
+      status: result.statusCode,
+      headers: buildResponseHeaders(result.extraHeaders),
+    });
   };
 }
 
